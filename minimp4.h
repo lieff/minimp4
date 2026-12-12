@@ -3141,7 +3141,11 @@ broken_android_meta_hack:
         case BOX_stss:  //ISO/IEC 14496-12 Sync Sample Box.
             // version/flags already consumed by g_fullbox (use_track_flag=1).
             {
-                unsigned count = READ(4);
+                unsigned count;
+                // Same depth-0 use_track_flag gap as BOX_stsz/BOX_stsc above.
+                if (!tr)
+                    break;
+                count = READ(4);
                 // Same file-declared count as stsz/stsc: 4 bytes per entry.
                 if (count > payload_bytes / 4)
                     count = (unsigned)(payload_bytes / 4);
