@@ -3476,12 +3476,14 @@ broken_android_meta_hack:
             if (!tr)
                 break;
             tr->object_type_indication = MP4_OBJECT_TYPE_AVC;
+            free(tr->dsi);
+            tr->dsi = NULL;
+            tr->dsi_bytes = 0;
             tr->dsi = (unsigned char*)minimp4_bounded_malloc((size_t)box_bytes);
             if (!tr->dsi)
             {
                 ERROR("out of memory");
             }
-            tr->dsi_bytes = 0;
             {
                 int spspps;
                 unsigned char *p = tr->dsi;
@@ -3532,12 +3534,14 @@ broken_android_meta_hack:
             if (!tr)
                 break;
             tr->object_type_indication = MP4_OBJECT_TYPE_HEVC;
+            free(tr->dsi);
+            tr->dsi = NULL;
+            tr->dsi_bytes = 0;
             tr->dsi = (unsigned char*)minimp4_bounded_malloc((size_t)box_bytes);
             if (!tr->dsi)
             {
                 ERROR("out of memory");
             }
-            tr->dsi_bytes = 0;
             {
                 // Copy the whole HEVCDecoderConfigurationRecord into dsi.
                 unsigned char *p = tr->dsi;
@@ -3588,12 +3592,14 @@ broken_android_meta_hack:
             // object_type_indication untouched and expose config via dsi.
             if (!tr)
                 break;
+            free(tr->dsi);
+            tr->dsi = NULL;
+            tr->dsi_bytes = 0;
             tr->dsi = (unsigned char*)minimp4_bounded_malloc((size_t)box_bytes);
             if (!tr->dsi)
             {
                 ERROR("out of memory");
             }
-            tr->dsi_bytes = 0;
             {
                 // Copy the whole AV1CodecConfigurationRecord into dsi.
                 unsigned char *p = tr->dsi;
