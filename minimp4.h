@@ -3035,8 +3035,7 @@ broken_android_meta_hack:
         if (depth)
         {
             // Skip box with bad size
-            assert(box_bytes > 0);
-            if (box_bytes > stack[depth].bytes)
+            if (box_bytes == 0 || box_bytes > stack[depth].bytes)
             {
                 TRACE(("Wrong %c%c%c%c box size: broken file?\n", (box_name >> 24)&255, (box_name >> 16)&255, (box_name >> 8)&255, box_name&255));
                 box_bytes = stack[depth].bytes;
