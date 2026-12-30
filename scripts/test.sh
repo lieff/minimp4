@@ -40,6 +40,14 @@ then
 fi
 rm out.mp4
 
+$EXEC vectors/foreman_slices.265 out.mp4
+if ! cmp ./out.mp4 vectors/out_hevc_slices_ref.mp4 >/dev/null 2>&1
+then
+    echo hevc slices test failed
+    exit 1
+fi
+rm out.mp4
+
 $EXEC -d vectors/out_ref.mp4 out.h264
 if ! cmp ./out.h264 vectors/foreman.264 >/dev/null 2>&1
 then

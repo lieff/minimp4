@@ -120,6 +120,8 @@ typedef boxsize_t MP4D_file_offset_t;
 #define HEVC_NAL_VPS 32
 #define HEVC_NAL_SPS 33
 #define HEVC_NAL_PPS 34
+#define HEVC_NAL_AUD 35
+#define HEVC_NAL_PREFIX_SEI 39
 #define HEVC_NAL_BLA_W_LP 16
 #define HEVC_NAL_CRA_NUT  21
 
@@ -441,6 +443,8 @@ typedef struct mp4_h26x_writer_tag
 #endif
     MP4E_mux_t *mux;
     int mux_track_id, is_hevc, need_vps, need_sps, need_pps, need_idr;
+    unsigned char *hevc_sei;    // SEI for the next HEVC picture
+    int hevc_sei_bytes;
 } mp4_h26x_writer_t;
 
 int mp4_h26x_write_init(mp4_h26x_writer_t *h, MP4E_mux_t *mux, int width, int height, int is_hevc);
@@ -2438,6 +2442,8 @@ int mp4_h26x_write_init(mp4_h26x_writer_t *h, MP4E_mux_t *mux, int width, int he
     h->need_sps = 1;
     h->need_pps = 1;
     h->need_idr = 1;
+    h->hevc_sei = NULL;
+    h->hevc_sei_bytes = 0;
 #if MINIMP4_TRANSCODE_SPS_ID
     memset(&h->sps_patcher, 0, sizeof(h264_sps_id_patcher_t));
 #endif
@@ -2460,17 +2466,28 @@ void mp4_h26x_write_close(mp4_h26x_writer_t *h)
             free(p->pps_cache[i]);
     }
 #endif
+    free(h->hevc_sei);
     memset(h, 0, sizeof(*h));
+}
+
+static void put_nal_with_size(unsigned char *dst, const unsigned char *nal, int sizeof_nal)
+{
+    dst[0] = (unsigned char)(sizeof_nal >> 24);
+    dst[1] = (unsigned char)(sizeof_nal >> 16);
+    dst[2] = (unsigned char)(sizeof_nal >>  8);
+    dst[3] = (unsigned char)(sizeof_nal);
+    memcpy(dst + 4, nal, sizeof_nal);
 }
 
 static int mp4_h265_write_nal(mp4_h26x_writer_t *h, const unsigned char *nal, int sizeof_nal, unsigned timeStamp90kHz_next)
 {
     int payload_type = (nal[0] >> 1) & 0x3f;
     int is_intra = payload_type >= HEVC_NAL_BLA_W_LP && payload_type <= HEVC_NAL_CRA_NUT;
+    int is_first_slice = payload_type < HEVC_NAL_VPS && sizeof_nal > 2 && (nal[2] & 0x80); // first_slice_segment_in_pic_flag
     int err = MP4E_STATUS_OK;
     //printf("payload_type=%d, intra=%d\n", payload_type, is_intra);
 
-    if (is_intra && !h->need_sps && !h->need_pps && !h->need_vps)
+    if (is_intra && is_first_slice && !h->need_sps && !h->need_pps && !h->need_vps)
         h->need_idr = 0;
     switch (payload_type)
     {
@@ -2486,22 +2503,41 @@ static int mp4_h265_write_nal(mp4_h26x_writer_t *h, const unsigned char *nal, in
         MP4E_set_pps(h->mux, h->mux_track_id, nal, sizeof_nal);
         h->need_pps = 0;
         break;
+    case HEVC_NAL_AUD:
+        break;  // access unit delimiter, nothing to be done
+    case HEVC_NAL_PREFIX_SEI:
+        {
+            // SEI belongs to the next picture, keep it until its first slice
+            unsigned char *sei = (unsigned char *)realloc(h->hevc_sei, h->hevc_sei_bytes + 4 + sizeof_nal);
+            if (!sei)
+                return MP4E_STATUS_NO_MEMORY;
+            put_nal_with_size(sei + h->hevc_sei_bytes, nal, sizeof_nal);
+            h->hevc_sei = sei;
+            h->hevc_sei_bytes += 4 + sizeof_nal;
+        }
+        break;
     default:
         if (h->need_vps || h->need_sps || h->need_pps || h->need_idr)
-            return MP4E_STATUS_BAD_ARGUMENTS;
         {
-            unsigned char *tmp = (unsigned char *)malloc(4 + sizeof_nal);
+            h->hevc_sei_bytes = 0;
+            return MP4E_STATUS_BAD_ARGUMENTS;
+        }
+        {
+            // Other slices and NAL units of the same picture continue its sample
+            int sample_kind = MP4E_SAMPLE_CONTINUATION;
+            int sei_bytes = is_first_slice ? h->hevc_sei_bytes : 0;
+            unsigned char *tmp = (unsigned char *)malloc(sei_bytes + 4 + sizeof_nal);
             if (!tmp)
                 return MP4E_STATUS_NO_MEMORY;
-            int sample_kind = MP4E_SAMPLE_DEFAULT;
-            tmp[0] = (unsigned char)(sizeof_nal >> 24);
-            tmp[1] = (unsigned char)(sizeof_nal >> 16);
-            tmp[2] = (unsigned char)(sizeof_nal >>  8);
-            tmp[3] = (unsigned char)(sizeof_nal);
-            memcpy(tmp + 4, nal, sizeof_nal);
-            if (is_intra)
-                sample_kind = MP4E_SAMPLE_RANDOM_ACCESS;
-            err = MP4E_put_sample(h->mux, h->mux_track_id, tmp, 4 + sizeof_nal, timeStamp90kHz_next, sample_kind);
+            if (sei_bytes)
+                memcpy(tmp, h->hevc_sei, sei_bytes);
+            put_nal_with_size(tmp + sei_bytes, nal, sizeof_nal);
+            if (is_first_slice)
+            {
+                sample_kind = is_intra ? MP4E_SAMPLE_RANDOM_ACCESS : MP4E_SAMPLE_DEFAULT;
+                h->hevc_sei_bytes = 0;
+            }
+            err = MP4E_put_sample(h->mux, h->mux_track_id, tmp, sei_bytes + 4 + sizeof_nal, timeStamp90kHz_next, sample_kind);
             free(tmp);
         }
         break;
