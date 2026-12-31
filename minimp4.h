@@ -990,6 +990,8 @@ static int append_mem(minimp4_vector_t *v, const void *mem, int bytes)
     int i;
     unsigned char size[2];
     const unsigned char *p = v->data;
+    if (bytes < 0 || bytes > 0xffff)
+        return 0;
     for (i = 0; i + 2 < v->bytes;)
     {
         int cb = p[i]*256 + p[i + 1];
@@ -999,7 +1001,12 @@ static int append_mem(minimp4_vector_t *v, const void *mem, int bytes)
     }
     size[0] = bytes >> 8;
     size[1] = bytes;
-    return minimp4_vector_put(v, size, 2) && minimp4_vector_put(v, mem, bytes);
+    if (!minimp4_vector_put(v, size, 2))
+        return 0;
+    if (minimp4_vector_put(v, mem, bytes))
+        return 1;
+    v->bytes -= 2;
+    return 0;
 }
 
 static int items_count(minimp4_vector_t *v)
@@ -1346,7 +1353,7 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
         track_t *tr = ((track_t*)mux->tracks.data) + ntr;
         index_bytes += TRACK_HEADER_BYTES;          // fixed amount (implementation-dependent)
         // may need extra 4 bytes for duration field + 4 bytes for worst-case random access box
-        index_bytes += tr->smpl.bytes * (sizeof(sample_t) + 4 + 4) / sizeof(sample_t);
+        index_bytes += tr->smpl.bytes / sizeof(sample_t) * (sizeof(sample_t) + 4 + 4);
         index_bytes += tr->vsps.bytes;
         index_bytes += tr->vpps.bytes;
         index_bytes += tr->vvps.bytes;
@@ -2118,7 +2125,9 @@ static void minimp4_bs_put_golomb(bs_t *bs, unsigned val)
         size++;
     } while (t >>= 1);
 
-    minimp4_bs_put_bits(bs, 2*size - 1, val + 1);
+    if (size > 1)
+        minimp4_bs_put_bits(bs, size - 1, 0);
+    minimp4_bs_put_bits(bs, size, val + 1);
 }
 
 static void minimp4_bs_init_bits(bs_t *bs, void *data)
@@ -2447,7 +2456,7 @@ int mp4_h26x_write_init(mp4_h26x_writer_t *h, MP4E_mux_t *mux, int width, int he
 #if MINIMP4_TRANSCODE_SPS_ID
     memset(&h->sps_patcher, 0, sizeof(h264_sps_id_patcher_t));
 #endif
-    return MP4E_STATUS_OK;
+    return h->mux_track_id < 0 ? h->mux_track_id : MP4E_STATUS_OK;
 }
 
 void mp4_h26x_write_close(mp4_h26x_writer_t *h)
@@ -2572,6 +2581,8 @@ int mp4_h26x_write_nal(mp4_h26x_writer_t *h, const unsigned char *nal, int lengt
         // - save all different SPS and PPS
         // nal_put_esc() can expand the NAL by up to 4/3 (a 0x03 emulation-
         // prevention byte after every two zero bytes) plus the 4-byte start code.
+        if (sizeof_nal > INT_MAX/4)
+            return MP4E_STATUS_NO_MEMORY;
         nal1 = (unsigned char *)malloc(sizeof_nal*4/3 + 32);
         if (!nal1)
             return MP4E_STATUS_NO_MEMORY;
@@ -2593,6 +2604,7 @@ exit_with_free:
         sizeof_nal = transcode_nalu(&h->sps_patcher, nal2, sizeof_nal, nal1);
         if (!sizeof_nal)
             goto exit_with_free;
+        int nal1_bytes = sizeof_nal;
         sizeof_nal = nal_put_esc(nal2, nal1, sizeof_nal);
 
         switch (payload_type) {
@@ -2617,7 +2629,7 @@ exit_with_free:
             if (!h->need_pps && !h->need_idr)
             {
                 bit_reader_t bs[1];
-                init_bits(bs, nal + 1, sizeof_nal - 4 - 1);
+                init_bits(bs, nal1 + 1, nal1_bytes - 1);
                 unsigned first_mb_in_slice = ue_bits(bs);
                 //unsigned slice_type = ue_bits(bs);
                 int sample_kind = MP4E_SAMPLE_DEFAULT;
@@ -2772,7 +2784,7 @@ static void my_fseek(MP4D_demux_t *mp4, boxsize_t pos, int *eof_flag)
 */
 enum { MINIMP4_MAX_ALLOC_BYTES = 256u * 1024u * 1024u };
 
-static void *minimp4_bounded_malloc(size_t size)
+static void *minimp4_bounded_malloc(uint64_t size)
 {
     if (size > MINIMP4_MAX_ALLOC_BYTES)
         return NULL;
@@ -3214,9 +3226,9 @@ broken_android_meta_hack:
                 // (uint64_t) cast: same native-arithmetic-overflow gap as
                 // BOX_stsz's entry_size MALLOC above, on this box's own
                 // unbounded, file-declared count.
+                tr->timestamp_count = 0;
                 MALLOC(unsigned int*, tr->timestamp, (uint64_t)ts_capacity*4);
                 MALLOC(unsigned int*, tr->duration, (uint64_t)ts_capacity*4);
-                tr->timestamp_count = 0;
 #endif
 
                 for (i = 0; i < count; i++)
@@ -3299,6 +3311,7 @@ broken_android_meta_hack:
                     unsigned j, k = 0;
                     MALLOC(unsigned int*, tr->comp_timestamp, (uint64_t)tr->timestamp_count * sizeof(unsigned int));
                     tr->comp_timestamp_count = tr->timestamp_count;
+                    memcpy(tr->comp_timestamp, tr->timestamp, (size_t)tr->timestamp_count * sizeof(unsigned int));
                     for (i = 0; i < count && k < tr->timestamp_count; i++)
                     {
                         unsigned sc = READ(4);
@@ -3336,6 +3349,7 @@ broken_android_meta_hack:
 #if !MP4D_64BIT_SUPPORTED
                     if (tr->chunk_offset[i])
                     {
+                        tr->chunk_count = i;
                         ERROR("UNSUPPORTED FEATURE: 64-bit chunk_offset not supported!");
                     }
 #endif
@@ -3514,7 +3528,7 @@ broken_android_meta_hack:
             free(tr->dsi);
             tr->dsi = NULL;
             tr->dsi_bytes = 0;
-            tr->dsi = (unsigned char*)minimp4_bounded_malloc((size_t)box_bytes);
+            tr->dsi = (unsigned char*)minimp4_bounded_malloc(box_bytes);
             if (!tr->dsi)
             {
                 ERROR("out of memory");
@@ -3572,7 +3586,7 @@ broken_android_meta_hack:
             free(tr->dsi);
             tr->dsi = NULL;
             tr->dsi_bytes = 0;
-            tr->dsi = (unsigned char*)minimp4_bounded_malloc((size_t)box_bytes);
+            tr->dsi = (unsigned char*)minimp4_bounded_malloc(box_bytes);
             if (!tr->dsi)
             {
                 ERROR("out of memory");
@@ -3630,7 +3644,7 @@ broken_android_meta_hack:
             free(tr->dsi);
             tr->dsi = NULL;
             tr->dsi_bytes = 0;
-            tr->dsi = (unsigned char*)minimp4_bounded_malloc((size_t)box_bytes);
+            tr->dsi = (unsigned char*)minimp4_bounded_malloc(box_bytes);
             if (!tr->dsi)
             {
                 ERROR("out of memory");
@@ -3913,6 +3927,8 @@ static int sample_to_chunk(MP4D_track_t *tr, unsigned nsample, unsigned *nfirst_
 static int nearest_sync_sample(MP4D_track_t *tr, unsigned nsample)
 {
     int i;
+    if (!tr->syncsamples)
+        return -1;
     for (i = (int)tr->syncsamples_count - 1; i >= 0; i--)
     {
         if (nsample >= tr->syncsamples[i])
@@ -3926,7 +3942,7 @@ MP4D_file_offset_t MP4D_frame_offset(const MP4D_demux_t *mp4, unsigned ntrack, u
 {
     MP4D_track_t *tr = mp4->track + ntrack;
     unsigned ns;
-    int nchunk = sample_to_chunk(tr, nsample, &ns);
+    int nchunk = tr->chunk_offset && tr->entry_size ? sample_to_chunk(tr, nsample, &ns) : -1;
     MP4D_file_offset_t offset;
 
     if (nchunk < 0 || !tr->chunk_offset || !tr->entry_size)
@@ -3942,6 +3958,10 @@ MP4D_file_offset_t MP4D_frame_offset(const MP4D_demux_t *mp4, unsigned ntrack, u
         // end up numerically valid while its array stayed NULL. Fuzzer
         // found this as a null-pointer deref.
         *frame_bytes = 0;
+        if (dts) *dts = 0;
+        if (pts) *pts = 0;
+        if (duration) *duration = 0;
+        if (is_sync) *is_sync = 0;
         return 0;
     }
 
